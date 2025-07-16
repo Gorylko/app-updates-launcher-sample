@@ -6,7 +6,8 @@
         xmlns:local="clr-namespace:Voblauncher.UI"
         mc:Ignorable="d"
         Title="VobLauncher" Height="450" Width="800"
-        Background="#1e1e2e" WindowStartupLocation="CenterScreen">
+        Background="#1e1e2e" WindowStartupLocation="CenterScreen"
+        Icon="pack://application:,,,/app.ico">
     <Grid Margin="10">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
