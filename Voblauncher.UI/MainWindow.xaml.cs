@@ -119,7 +119,7 @@ public partial class MainWindow : Window
     }
     private void LaunchGameButton_OnClick(object sender, RoutedEventArgs e)
     {
-        try { var installed = store.GetInstalled() ?? throw new InvalidOperationException("Install a build first."); var path = BuildStore.Executable(installed.Id); Process.Start(new ProcessStartInfo(path) { WorkingDirectory = Path.GetDirectoryName(path)!, UseShellExecute = true }); }
+        try { var installed = store.GetInstalled() ?? throw new InvalidOperationException("Install a build first."); var path = store.GetExecutable(installed); Process.Start(new ProcessStartInfo(path) { WorkingDirectory = Path.GetDirectoryName(path)!, UseShellExecute = true }); }
         catch (Exception ex) { StatusText.Text = "Could not start the game: " + ex.Message; }
     }
     private void HelpButton_Click(object sender, RoutedEventArgs e) => MessageBox.Show("Accept your invitation to the private game repository. Install GitHub CLI from cli.github.com, run 'gh auth login --web' in a terminal, then click Connect GitHub CLI. You can also use your own read-only personal access token. The launcher holds the token in memory only.", "Private playtest access", MessageBoxButton.OK, MessageBoxImage.Information);

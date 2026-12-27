@@ -1,6 +1,8 @@
 using System.Net.Http;
+using System.IO;
 using System.Net.Http.Headers;
 using System.Text.Json;
+using System.Security.Cryptography;
 using Voblauncher.UI.Models;
 namespace Voblauncher.UI.Services;
 public sealed class GithubBuildService
@@ -18,7 +20,8 @@ public sealed class GithubBuildService
     public async Task<string> GetUserAsync(string token)
     {
         using var request = Request(new Uri("https://api.github.com/user"), token, "application/vnd.github+json");
-        using var response = await Client.SendAsync(request);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var response = await Client.SendAsync(request, timeout.Token);
         if (!response.IsSuccessStatusCode) throw new InvalidOperationException($"GitHub sign-in failed ({(int)response.StatusCode}). Check your account and credentials.");
         using var document = JsonDocument.Parse(await response.Content.ReadAsStreamAsync());
         return document.RootElement.GetProperty("login").GetString() ?? throw new InvalidOperationException("GitHub did not return an account name.");
@@ -26,7 +29,8 @@ public sealed class GithubBuildService
     public async Task<BuildModel> LatestAsync(string token)
     {
         using var request = Request(new Uri("https://api.github.com/repos/Gorylko/sample-unity-app/releases?per_page=100"), token, "application/vnd.github+json");
-        using var response = await Client.SendAsync(request);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var response = await Client.SendAsync(request, timeout.Token);
         if (!response.IsSuccessStatusCode) throw new InvalidOperationException($"GitHub returned {(int)response.StatusCode}. Check your token and repository invitation.");
         using var document = JsonDocument.Parse(await response.Content.ReadAsStreamAsync());
         foreach (var release in document.RootElement.EnumerateArray())
@@ -34,15 +38,69 @@ public sealed class GithubBuildService
             if (release.GetProperty("draft").GetBoolean() || release.GetProperty("prerelease").GetBoolean()) continue;
             var tag = release.GetProperty("tag_name").GetString();
             if (tag == null || !tag.StartsWith("playtest-", StringComparison.Ordinal)) continue;
+            BuildModel? build = null;
+            ReleaseAsset? manifest = null;
             foreach (var asset in release.GetProperty("assets").EnumerateArray())
             {
-                if (asset.GetProperty("name").GetString() != "Build.zip" || asset.GetProperty("state").GetString() != "uploaded") continue;
+                var name = asset.GetProperty("name").GetString();
+                if ((name != "Build.zip" && name != "Files.json") || asset.GetProperty("state").GetString() != "uploaded") continue;
                 var id = asset.GetProperty("id").GetInt64();
                 var digest = asset.TryGetProperty("digest", out var d) && d.ValueKind == JsonValueKind.String ? d.GetString() : null;
-                return new BuildModel(id, tag, new Uri($"https://api.github.com/repos/Gorylko/sample-unity-app/releases/assets/{id}"), asset.GetProperty("size").GetInt64(), digest);
+                var url = new Uri($"https://api.github.com/repos/Gorylko/sample-unity-app/releases/assets/{id}");
+                var size = asset.GetProperty("size").GetInt64();
+                if (name == "Build.zip") build = new BuildModel(id, tag, url, size, digest);
+                else manifest = new ReleaseAsset(url, size, digest);
             }
+            if (build != null) return build with { Manifest = manifest };
         }
         throw new InvalidOperationException("No published release containing Build.zip was found.");
+    }
+    public async Task<BuildManifest> ReadManifestAsync(ReleaseAsset asset, string token)
+    {
+        const long maxBytes = 16 * 1024 * 1024;
+        if (asset.Size <= 0 || asset.Size > maxBytes || asset.Digest == null || !asset.Digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+            throw new ManifestUnavailableException("The update manifest is missing a valid size or SHA-256 digest.");
+        using var request = Request(asset.ApiUrl, token, "application/octet-stream");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var response = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        response.EnsureSuccessStatusCode();
+        await using var input = await response.Content.ReadAsStreamAsync();
+        using var buffer = new System.IO.MemoryStream();
+        var chunk = new byte[81920]; int read;
+        while ((read = await ReadWithTimeoutAsync(input, chunk)) != 0)
+        {
+            if (buffer.Length + read > asset.Size) throw new InvalidOperationException("The update manifest is too large.");
+            await buffer.WriteAsync(chunk.AsMemory(0, read));
+        }
+        if (buffer.Length != asset.Size || !Convert.ToHexString(SHA256.HashData(buffer.ToArray())).Equals(asset.Digest[7..], StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("The update manifest failed its integrity check.");
+        return JsonSerializer.Deserialize<BuildManifest>(buffer.ToArray()) ?? throw new InvalidOperationException("The update manifest is empty.");
+    }
+
+    internal static byte[] FetchRange(Uri url, string token, long start, long end, long total)
+    {
+        using var request = Request(url, token, "application/octet-stream");
+        request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(start, end);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        using var response = Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).GetAwaiter().GetResult();
+        if (response.StatusCode == System.Net.HttpStatusCode.OK)
+            throw new RangeNotSupportedException("The release server does not support partial downloads.");
+        response.EnsureSuccessStatusCode();
+        if (response.StatusCode != System.Net.HttpStatusCode.PartialContent)
+            throw new InvalidOperationException("The server returned an unexpected response to a partial download.");
+        var range = response.Content.Headers.ContentRange;
+        if (range == null || range.From != start || range.To != end || range.Length != total)
+            throw new InvalidOperationException("The server returned an unexpected download range.");
+        using var input = response.Content.ReadAsStreamAsync(timeout.Token).GetAwaiter().GetResult();
+        var bytes = new byte[checked((int)(end - start + 1))];
+        var offset = 0;
+        while (offset < bytes.Length)
+        {
+            var read = input.ReadAsync(bytes.AsMemory(offset), timeout.Token).AsTask().GetAwaiter().GetResult();
+            if (read == 0) throw new EndOfStreamException("The download range was incomplete.");
+            offset += read;
+        }
+        return bytes;
     }
     public async Task DownloadAsync(BuildModel build, string token, string path, IProgress<double> progress)
     {
@@ -52,7 +110,13 @@ public sealed class GithubBuildService
         await using var input = await response.Content.ReadAsStreamAsync();
         await using var output = new System.IO.FileStream(path, System.IO.FileMode.CreateNew, System.IO.FileAccess.Write, System.IO.FileShare.None, 131072, true);
         var buffer = new byte[131072]; long total = 0; int count;
-        while ((count = await input.ReadAsync(buffer)) > 0) { await output.WriteAsync(buffer.AsMemory(0,count)); total += count; if (build.Size > 0) progress.Report(Math.Min(100, total * 100d / build.Size)); }
+        while ((count = await ReadWithTimeoutAsync(input, buffer)) > 0) { await output.WriteAsync(buffer.AsMemory(0,count)); total += count; if (build.Size > 0) progress.Report(Math.Min(100, total * 100d / build.Size)); }
         if (total != build.Size) throw new InvalidOperationException("The download was incomplete. Please retry.");
     }
+    private static async Task<int> ReadWithTimeoutAsync(System.IO.Stream input, byte[] buffer)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        return await input.ReadAsync(buffer.AsMemory(), timeout.Token);
+    }
 }
+internal sealed class ManifestUnavailableException(string message) : Exception(message);
