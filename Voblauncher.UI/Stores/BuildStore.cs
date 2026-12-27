@@ -78,6 +78,13 @@ public sealed class BuildStore
                 : JsonSerializer.Serialize(new { Id = build.Id.ToString(System.Globalization.CultureInfo.InvariantCulture), Tag = build.Tag, Folder = folder });
             await File.WriteAllTextAsync(markerTemp, marker);
             File.Move(markerTemp, Marker, true);
+
+            if (previous != null)
+            {
+                var previousDirectory = Path.GetDirectoryName(GetExecutable(previous))!;
+                try { Directory.Delete(previousDirectory, true); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            }
         }
         finally { try { Directory.Delete(temp, true); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { } }
     }

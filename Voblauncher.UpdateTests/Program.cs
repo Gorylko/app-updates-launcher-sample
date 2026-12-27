@@ -73,6 +73,7 @@ await store.InstallAsync(Build(2, manifest),"test",service,progress);
 if (store.GetInstalled()?.Id != 2 || !File.ReadAllBytes(Path.Combine(testRoot,"versions","2","same.bin")).SequenceEqual(same) ||
     !File.ReadAllBytes(Path.Combine(testRoot,"versions","2","changed.bin")).SequenceEqual(updated) ||
     File.Exists(Path.Combine(testRoot,"versions","2","removed.bin"))) throw new Exception("Incremental result mismatch");
+if (Directory.Exists(old)) throw new Exception("Previous build was not removed after updating");
 if (bytesServed >= zipBytes.Length * 0.75) throw new Exception($"Incremental download too large: {bytesServed}/{zipBytes.Length}");
 if (progress.Updates[0] != new DownloadProgress(0, 0, null) ||
     progress.Updates[^1] != new DownloadProgress(100, bytesServed, null) ||
@@ -93,9 +94,9 @@ await store.InstallAsync(Build(2,manifest),"test",service,progress);
 var repaired = store.GetInstalled();
 if (repaired?.Id != 2 || repaired.Folder == null ||
     !File.ReadAllBytes(Path.Combine(Path.GetDirectoryName(store.GetExecutable(repaired))!,"changed.bin")).SequenceEqual(updated) ||
-    File.ReadAllText(Path.Combine(testRoot,"versions","2","changed.bin")) != "damaged")
-    throw new Exception("Repair did not preserve the previous directory");
-Console.WriteLine("PASS repair of existing version uses a new directory");
+    Directory.Exists(Path.Combine(testRoot,"versions","2")))
+    throw new Exception("Repair did not replace the previous directory");
+Console.WriteLine("PASS repair of existing version removes the previous directory");
 try { JsonSerializer.Deserialize<LegacyInstalled>(File.ReadAllText(Path.Combine(testRoot,"installed.json"))); throw new Exception("Legacy client accepted a new-format repair marker"); }
 catch (JsonException) { }
 Console.WriteLine("PASS old launchers fail safely after repair");
