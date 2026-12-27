@@ -1,9 +1,2 @@
-namespace Voblauncher.UI.Models
-{
-    public record BuildModel
-    {
-        public required Uri DownloadUrl { get; init; }
-
-        public required Version Version { get; init; }
-    }
-}
+namespace Voblauncher.UI.Models;
+public sealed record BuildModel(long Id, string Tag, Uri AssetApiUrl, long Size, string? Digest);

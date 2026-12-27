@@ -1,110 +1,135 @@
-﻿using System.Diagnostics;
+using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Windows;
+using System.Windows.Input;
 using Voblauncher.UI.Models;
 using Voblauncher.UI.Services;
 using Voblauncher.UI.Stores;
-
 namespace Voblauncher.UI;
-
-/// <summary>
-/// Interaction logic for MainWindow.xaml
-/// </summary>
 public partial class MainWindow : Window
 {
-    private readonly GithubBuildService _buildService;
-    private readonly GameVersionStore _gameVersionStore;
-    private readonly BuildStore _buildStore;
-
-    private IReadOnlyCollection<BuildModel> _builds;
-    private Version? _installedVersion;
+    private readonly GithubBuildService service = new();
+    private readonly BuildStore store = new();
+    private BuildModel? latest;
+    private string? token;
+    private bool busy;
 
     public MainWindow()
     {
-        _buildService = new GithubBuildService("Gorylko", "sample-unity-app");
-        _gameVersionStore = new GameVersionStore();
-        _buildStore = new BuildStore();
-
         InitializeComponent();
+        RefreshInstalled();
+        Busy(false);
+        Loaded += async (_, _) => await ConnectCliAsync();
     }
-
-    protected override async void OnInitialized(EventArgs e)
+    private void RefreshInstalled()
     {
-        base.OnInitialized(e);
-
-        await SyncVersionsAsync();
+        var installed = store.GetInstalled();
+        VersionText.Text = installed == null ? "No game installed" : $"Installed: {installed.Tag}";
+        LaunchGameButton.IsEnabled = !busy && installed != null;
     }
-
+    private void Busy(bool value)
+    {
+        busy = value;
+        LoginButton.IsEnabled = !value;
+        TokenButton.IsEnabled = !value;
+        TokenBox.IsEnabled = !value;
+        CheckButton.IsEnabled = !value && token != null;
+        DownloadButton.IsEnabled = !value && latest != null && token != null;
+        LaunchGameButton.IsEnabled = !value && store.GetInstalled() != null;
+    }
+    private async void Login_Click(object sender, RoutedEventArgs e)
+    {
+        if (token != null)
+        {
+            token = null; latest = null;
+            LoginButton.Content = "Connect GitHub CLI";
+            AccountText.Text = "Connect your GitHub CLI account to access private builds.";
+            StatusText.Text = "Signed out of the launcher. GitHub CLI remains signed in.";
+            Busy(false);
+            return;
+        }
+        await ConnectCliAsync();
+    }
+    private async Task ConnectCliAsync()
+    {
+        if (busy) return;
+        Busy(true);
+        try
+        {
+            StatusText.Text = "Connecting to GitHub CLI…";
+            var start = new ProcessStartInfo("gh") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+            start.ArgumentList.Add("auth"); start.ArgumentList.Add("token"); start.ArgumentList.Add("--hostname"); start.ArgumentList.Add("github.com");
+            using var process = Process.Start(start) ?? throw new InvalidOperationException("Could not start GitHub CLI.");
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var stdout = process.StandardOutput.ReadToEndAsync(timeout.Token);
+            var stderr = process.StandardError.ReadToEndAsync(timeout.Token);
+            try { await process.WaitForExitAsync(timeout.Token); }
+            catch (OperationCanceledException) { try { process.Kill(true); } catch (InvalidOperationException) { } throw new InvalidOperationException("GitHub CLI took too long to respond."); }
+            var value = (await stdout).Trim();
+            await stderr;
+            if (process.ExitCode != 0 || string.IsNullOrWhiteSpace(value)) throw new InvalidOperationException("GitHub CLI is not signed in. Run 'gh auth login --web' and try again.");
+            await ConnectAsync(value);
+            await CheckLatestAsync();
+        }
+        catch (Win32Exception) { StatusText.Text = "GitHub CLI was not found. Install it, run 'gh auth login --web', then try again."; }
+        catch (Exception ex) { StatusText.Text = ex.Message; }
+        finally { Busy(false); }
+    }
+    private async void TokenButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrWhiteSpace(TokenBox.Password)) { StatusText.Text = "Enter your GitHub token first."; return; }
+        Busy(true);
+        try { await ConnectAsync(TokenBox.Password.Trim()); TokenBox.Clear(); await CheckLatestAsync(); }
+        catch (Exception ex) { StatusText.Text = ex.Message; }
+        finally { Busy(false); }
+    }
+    private async Task ConnectAsync(string value)
+    {
+        var username = await service.GetUserAsync(value);
+        token = value;
+        latest = null;
+        LoginButton.Content = "Disconnect";
+        AccountText.Text = $"Connected as {username}";
+        StatusText.Text = "Connected. Checking for updates…";
+    }
     private async void CheckVersionsButton_Click(object sender, RoutedEventArgs e)
     {
-        DownloadProgressBar.Value = 50;
-        await SyncVersionsAsync();
-        DownloadProgressBar.Value = 0;
+        if (token == null) { StatusText.Text = "Connect GitHub first."; return; }
+        Busy(true);
+        try { await CheckLatestAsync(); }
+        catch (Exception ex) { StatusText.Text = ex.Message; }
+        finally { Busy(false); }
     }
-    
+    private async Task CheckLatestAsync()
+    {
+        if (token == null) return;
+        latest = null;
+        StatusText.Text = "Checking GitHub…";
+        latest = await service.LatestAsync(token);
+        StatusText.Text = store.GetInstalled()?.Id == latest.Id ? "Your game is up to date." : $"Build {latest.Tag} is ready to install.";
+    }
     private async void DownloadButton_Click(object sender, RoutedEventArgs e)
     {
-        var build = _builds.MaxBy(x => x.Version);
-        if (build == null)
-        {
-            return;
-        }
-
-        DownloadProgressBar.Value = 0;
-        StatusText.Text = $"Downloading {build.Version}...";
-
-        var file = await _buildService.DownloadBuildAsync(build.DownloadUrl);
-        DownloadProgressBar.Value = 60;
-        await _buildStore.StoreAsync(file, build.Version);
-
-        StatusText.Text = $"Downloaded {build.Version} ✔";
-
-        await _gameVersionStore.SaveVersion(build.Version);
-
-        await SyncVersionsAsync();
-        VersionText.Text = $"Version: {build.Version}";
-        DownloadProgressBar.Value = 0;
+        if (latest == null || token == null) return;
+        Busy(true); DownloadProgressBar.Value = 0;
+        try { StatusText.Text = "Downloading and installing…"; var progress = new Progress<double>(p => { DownloadProgressBar.Value = p; ProgressText.Text = $"{p:F0}%"; }); await store.InstallAsync(latest, token, service, progress); RefreshInstalled(); StatusText.Text = "Ready to play."; ProgressText.Text = "Installed successfully"; }
+        catch (Exception ex) { StatusText.Text = "Installation failed: " + ex.Message; }
+        finally { Busy(false); }
     }
-
-    private async Task SyncVersionsAsync()
-    {
-        _builds = await _buildService.ListBuildVersionsAsync();
-
-        _installedVersion = await _gameVersionStore.GetInstalledVersionAsync();
-        if (_installedVersion != null)
-        {
-            VersionText.Text = $"Version: {_installedVersion}";
-        }
-
-        if (_builds.Any(x => x.Version > _installedVersion))
-        {
-            DownloadButton.Visibility = Visibility.Visible;
-            LaunchGameButton.Visibility = Visibility.Collapsed;
-            StatusText.Text = "New versions available!";
-        }
-        else
-        {
-            DownloadButton.Visibility = Visibility.Collapsed;
-            LaunchGameButton.Visibility = Visibility.Visible;
-            StatusText.Text = "You have the latest version.";
-        }
-    }
-
     private void LaunchGameButton_OnClick(object sender, RoutedEventArgs e)
     {
-        if (_installedVersion == null)
-        {
-            MessageBox.Show("Please download a version first.", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
-            return;
-        }
-
-        var gamePath = Path.Combine("Downloads", _installedVersion.ToString(), "Game", "Builds", "Gavkala1.0.exe");
-        if (!File.Exists(gamePath))
-        {
-            MessageBox.Show("Game executable not found.", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
-            return;
-        }
-
-        Process.Start(gamePath);
+        try { var installed = store.GetInstalled() ?? throw new InvalidOperationException("Install a build first."); var path = BuildStore.Executable(installed.Id); Process.Start(new ProcessStartInfo(path) { WorkingDirectory = Path.GetDirectoryName(path)!, UseShellExecute = true }); }
+        catch (Exception ex) { StatusText.Text = "Could not start the game: " + ex.Message; }
     }
+    private void HelpButton_Click(object sender, RoutedEventArgs e) => MessageBox.Show("Accept your invitation to the private game repository. Install GitHub CLI from cli.github.com, run 'gh auth login --web' in a terminal, then click Connect GitHub CLI. You can also use your own read-only personal access token. The launcher holds the token in memory only.", "Private playtest access", MessageBoxButton.OK, MessageBoxImage.Information);
+    private void TitleBar_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ClickCount == 2) { ToggleMaximize(); return; }
+        if (e.ButtonState == MouseButtonState.Pressed) DragMove();
+    }
+    private void ToggleMaximize() => WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+    private void Minimize_Click(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
+    private void Maximize_Click(object sender, RoutedEventArgs e) => ToggleMaximize();
+    private void Close_Click(object sender, RoutedEventArgs e) => Close();
 }
