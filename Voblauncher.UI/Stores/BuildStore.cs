@@ -34,7 +34,7 @@ public sealed class BuildStore
         return Path.Combine(root, "versions", value.Folder ?? value.Id.ToString(), "Game.exe");
     }
 
-    public async Task InstallAsync(BuildModel build, string token, GithubBuildService service, IProgress<double> progress)
+    public async Task InstallAsync(BuildModel build, string token, GithubBuildService service, IProgress<DownloadProgress> progress)
     {
         Directory.CreateDirectory(root);
         var versions = Path.Combine(root, "versions"); Directory.CreateDirectory(versions);
@@ -82,7 +82,7 @@ public sealed class BuildStore
         finally { try { Directory.Delete(temp, true); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { } }
     }
 
-    private static async Task InstallArchiveAsync(BuildModel build, string token, GithubBuildService service, string temp, string unpack, IProgress<double> progress)
+    private static async Task InstallArchiveAsync(BuildModel build, string token, GithubBuildService service, string temp, string unpack, IProgress<DownloadProgress> progress)
     {
         var zip = Path.Combine(temp, "Build.zip"); await service.DownloadAsync(build, token, zip, progress);
         if (build.Digest != null && build.Digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
@@ -93,7 +93,7 @@ public sealed class BuildStore
         await Task.Run(() => ZipFile.ExtractToDirectory(zip, unpack));
     }
 
-    private static void InstallIncremental(BuildModel build, string token, BuildManifest manifest, string previous, string unpack, IProgress<double> progress)
+    private static void InstallIncremental(BuildModel build, string token, BuildManifest manifest, string previous, string unpack, IProgress<DownloadProgress> progress)
     {
         var files = manifest.Files;
         if (manifest.Version != 1 || files == null || files.Count == 0 || files.Count > 100000) throw new InvalidOperationException("Unsupported or empty update manifest.");
@@ -107,7 +107,13 @@ public sealed class BuildStore
         }
         if (!paths.Contains("Game.exe")) throw new InvalidOperationException("The update manifest does not contain Game.exe.");
         Directory.CreateDirectory(unpack);
-        using var remote = new RangeReadStream(build.AssetApiUrl, token, build.Size);
+        var download = new DownloadProgress(0, 0, null);
+        progress.Report(download);
+        using var remote = new RangeReadStream(build.AssetApiUrl, token, build.Size, downloadedBytes =>
+        {
+            download = download with { DownloadedBytes = downloadedBytes };
+            progress.Report(download);
+        });
         using var archive = new ZipArchive(remote, ZipArchiveMode.Read);
         var entries = new Dictionary<string, ZipArchiveEntry>(StringComparer.Ordinal);
         foreach (var entry in archive.Entries)
@@ -139,7 +145,12 @@ public sealed class BuildStore
                 if (written != file.Size || !Convert.ToHexString(hash.GetHashAndReset()).Equals(file.Sha256, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("An update file failed its SHA-256 integrity check.");
             }
-            progress.Report(++done * 100d / files.Count);
+            var percent = ++done * 100 / files.Count;
+            if (percent != download.Percent)
+            {
+                download = download with { Percent = percent };
+                progress.Report(download);
+            }
         }
     }
     private static string HashFile(string path) { using var file = File.OpenRead(path); return Convert.ToHexString(SHA256.HashData(file)); }

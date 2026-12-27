@@ -5,11 +5,12 @@ internal sealed class RangeNotSupportedException(string message) : IOException(m
 
 // Seekable, bounded-cache view of a release asset. Every request is checked
 // against the expected range and total size; credentials stay on the API request.
-internal sealed class RangeReadStream(Uri url, string token, long length) : Stream
+internal sealed class RangeReadStream(Uri url, string token, long length, Action<long> reportDownloadedBytes) : Stream
 {
     private const int BlockSize = 1024 * 1024;
     private long position;
     private long cacheStart = -1;
+    private long downloadedBytes;
     private byte[] cache = [];
     public override bool CanRead => true;
     public override bool CanSeek => true;
@@ -28,6 +29,8 @@ internal sealed class RangeReadStream(Uri url, string token, long length) : Stre
                 cacheStart = position / BlockSize * BlockSize;
                 var end = Math.Min(length - 1, cacheStart + BlockSize - 1);
                 cache = GithubBuildService.FetchRange(url, token, cacheStart, end, length);
+                downloadedBytes += cache.Length;
+                reportDownloadedBytes(downloadedBytes);
             }
             var within = checked((int)(position - cacheStart));
             var amount = Math.Min(buffer.Length, cache.Length - within);

@@ -112,11 +112,42 @@ public partial class MainWindow : Window
     private async void DownloadButton_Click(object sender, RoutedEventArgs e)
     {
         if (latest == null || token == null) return;
-        Busy(true); DownloadProgressBar.Value = 0;
-        try { StatusText.Text = "Downloading and installing…"; var progress = new Progress<double>(p => { DownloadProgressBar.Value = p; ProgressText.Text = $"{p:F0}%"; }); await store.InstallAsync(latest, token, service, progress); RefreshInstalled(); StatusText.Text = "Ready to play."; ProgressText.Text = "Installed successfully"; }
+        Busy(true);
+        DownloadProgressBar.Value = 0;
+        ProgressText.Text = "";
+        var installing = true;
+        try
+        {
+            StatusText.Text = "Downloading and installing…";
+            var progress = new Progress<DownloadProgress>(download =>
+            {
+                if (!installing) return;
+                DownloadProgressBar.Value = download.Percent;
+                var downloaded = FormatSize(download.DownloadedBytes);
+                ProgressText.Text = download.TotalBytes is long total
+                    ? $"{download.Percent}% · {downloaded} / {FormatSize(total)}"
+                    : $"{download.Percent}% of files · {downloaded} downloaded";
+            });
+            await store.InstallAsync(latest, token, service, progress);
+            RefreshInstalled();
+            DownloadProgressBar.Value = 100;
+            StatusText.Text = "Ready to play.";
+            ProgressText.Text = "Installed successfully";
+        }
         catch (Exception ex) { StatusText.Text = "Installation failed: " + ex.Message; }
-        finally { Busy(false); }
+        finally
+        {
+            installing = false;
+            Busy(false);
+        }
     }
+    private static string FormatSize(long bytes) => bytes switch
+    {
+        >= 1L << 30 => $"{bytes / (double)(1L << 30):0.##} GiB",
+        >= 1L << 20 => $"{bytes / (double)(1L << 20):0.##} MiB",
+        >= 1L << 10 => $"{bytes / (double)(1L << 10):0.##} KiB",
+        _ => $"{bytes} B"
+    };
     private void LaunchGameButton_OnClick(object sender, RoutedEventArgs e)
     {
         try { var installed = store.GetInstalled() ?? throw new InvalidOperationException("Install a build first."); var path = store.GetExecutable(installed); Process.Start(new ProcessStartInfo(path) { WorkingDirectory = Path.GetDirectoryName(path)!, UseShellExecute = true }); }

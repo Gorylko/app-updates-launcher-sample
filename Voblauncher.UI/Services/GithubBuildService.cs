@@ -3,6 +3,7 @@ using System.IO;
 using System.Net.Http.Headers;
 using System.Text.Json;
 using System.Security.Cryptography;
+using System.Diagnostics;
 using Voblauncher.UI.Models;
 namespace Voblauncher.UI.Services;
 public sealed class GithubBuildService
@@ -102,16 +103,30 @@ public sealed class GithubBuildService
         }
         return bytes;
     }
-    public async Task DownloadAsync(BuildModel build, string token, string path, IProgress<double> progress)
+    public async Task DownloadAsync(BuildModel build, string token, string path, IProgress<DownloadProgress> progress)
     {
+        progress.Report(new DownloadProgress(0, 0, build.Size));
         using var request = Request(build.AssetApiUrl, token, "application/octet-stream");
         using var response = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
         if (!response.IsSuccessStatusCode) throw new InvalidOperationException($"Download failed: GitHub returned {(int)response.StatusCode}.");
         await using var input = await response.Content.ReadAsStreamAsync();
         await using var output = new System.IO.FileStream(path, System.IO.FileMode.CreateNew, System.IO.FileAccess.Write, System.IO.FileShare.None, 131072, true);
-        var buffer = new byte[131072]; long total = 0; int count;
-        while ((count = await ReadWithTimeoutAsync(input, buffer)) > 0) { await output.WriteAsync(buffer.AsMemory(0,count)); total += count; if (build.Size > 0) progress.Report(Math.Min(100, total * 100d / build.Size)); }
+        var buffer = new byte[131072];
+        long total = 0;
+        int count;
+        var reportTimer = Stopwatch.StartNew();
+        while ((count = await ReadWithTimeoutAsync(input, buffer)) > 0)
+        {
+            await output.WriteAsync(buffer.AsMemory(0, count));
+            total += count;
+            if (reportTimer.ElapsedMilliseconds < 100 || build.Size <= 0) continue;
+
+            var percent = (int)Math.Min(100, total * 100d / build.Size);
+            progress.Report(new DownloadProgress(percent, total, build.Size));
+            reportTimer.Restart();
+        }
         if (total != build.Size) throw new InvalidOperationException("The download was incomplete. Please retry.");
+        progress.Report(new DownloadProgress(100, total, build.Size));
     }
     private static async Task<int> ReadWithTimeoutAsync(System.IO.Stream input, byte[] buffer)
     {

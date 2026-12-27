@@ -68,12 +68,17 @@ var server = Task.Run(async () => {
 var zipUrl = new Uri($"http://127.0.0.1:{port}/archive");
 var manifestUrl = new Uri($"http://127.0.0.1:{port}/manifest");
 BuildModel Build(long id, byte[] m) => new(id,"test-"+id,zipUrl,zipBytes.Length,Digest(zipBytes),new ReleaseAsset(manifestUrl,m.Length,Digest(m)));
-var store = new BuildStore(testRoot); var service = new GithubBuildService(); var progress = new Progress<double>();
+var store = new BuildStore(testRoot); var service = new GithubBuildService(); var progress = new ProgressLog();
 await store.InstallAsync(Build(2, manifest),"test",service,progress);
 if (store.GetInstalled()?.Id != 2 || !File.ReadAllBytes(Path.Combine(testRoot,"versions","2","same.bin")).SequenceEqual(same) ||
     !File.ReadAllBytes(Path.Combine(testRoot,"versions","2","changed.bin")).SequenceEqual(updated) ||
     File.Exists(Path.Combine(testRoot,"versions","2","removed.bin"))) throw new Exception("Incremental result mismatch");
 if (bytesServed >= zipBytes.Length * 0.75) throw new Exception($"Incremental download too large: {bytesServed}/{zipBytes.Length}");
+if (progress.Updates[0] != new DownloadProgress(0, 0, null) ||
+    progress.Updates[^1] != new DownloadProgress(100, bytesServed, null) ||
+    !progress.Updates.Any(update => update.Percent < 100 && update.DownloadedBytes > 0) ||
+    progress.Updates.Any(update => update.TotalBytes != null))
+    throw new Exception("Incremental progress did not report the bytes fetched by range requests");
 Console.WriteLine($"PASS incremental install: downloaded {bytesServed} of {zipBytes.Length} archive bytes");
 
 manifest = Manifest(true);
@@ -102,8 +107,12 @@ if (store.GetInstalled()?.Folder != repaired.Folder) throw new Exception("Invali
 Console.WriteLine("PASS unsafe manifest paths are rejected");
 
 ranges = false; manifest = Manifest(false); bytesServed = 0;
+progress.Updates.Clear();
 await store.InstallAsync(Build(4,manifest),"test",service,progress);
 if (store.GetInstalled()?.Id != 4) throw new Exception("Full download fallback failed");
+if (!progress.Updates.Contains(new DownloadProgress(0, 0, zipBytes.Length)) ||
+    progress.Updates[^1] != new DownloadProgress(100, zipBytes.Length, zipBytes.Length))
+    throw new Exception("Full download fallback did not report the archive size");
 Console.WriteLine("PASS full archive fallback for server without range support");
 
 var legacyRoot = Path.Combine(sandbox, "legacy");
@@ -127,3 +136,9 @@ listener.Stop(); await server;
 Directory.Delete(sandbox, true);
 
 public record LegacyInstalled(long Id, string Tag);
+
+sealed class ProgressLog : IProgress<DownloadProgress>
+{
+    public List<DownloadProgress> Updates { get; } = [];
+    public void Report(DownloadProgress value) => Updates.Add(value);
+}
